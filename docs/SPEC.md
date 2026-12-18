@@ -65,12 +65,17 @@
   啟動時冪等重算未來排程（對帳函式可注入），**不承諾 cron 與儲存的原子交易**（C5）。
 - **啟動序列（固定）**：載入∕驗證設定→初始化**空** runtime slot∕佇列→對帳未來 cron→
   讀當前 L0 狀態→開始受理新工作。絕不回呼舊任務∕續舊 slot∕重發舊訊息。
-- **受理閘（實作正典，覆核 0527262-B1）**：`Scheduler(registry=…, state_reader=…,
+- **受理閘（實作正典，覆核 0527262-B1＋R5-B1）**：`Scheduler(registry=…, state_reader=…,
   required_buckets=…)`＋`startup(apply_cron)` 是唯一生產路徑。`run_begin` 對**每次新
   run** 先過受理檢查：paused **只擋 scheduled**（暫停語意＝停自動排程；manual∕
   interactive 明確放行）；L0 桶∕畸形∕讀不到**擋所有新 run**（回 `Yielded`，原因碼
-  `paused`／`breaker_open:<b>`／`l0_state_unavailable:<b>`…）。未注入依賴的
-  `Scheduler` ＝純程序內互斥原語，僅供測試∕內部組件，生產服務不得直接使用。
+  `paused`／`breaker_open:<b>`／`breaker_give_up:<b>`／`l0_state_unavailable:<b>`…）。
+  **交槽前重驗**（R5-B1）：排隊期間 L0 轉開∕任務被 pause 時，於取得空槽的瞬間
+  重跑同一受理檢查，仍blocked→`Yielded(當下原因)`，不得發 Slot。
+  **生產配置＝注册表＋L0 受理閘同時存在**：此配置下必須 `startup()` 成功才准受理，
+  未啟動一律 `Yielded("not_started")`（R5-B1：對帳先於受理）；desired 面存在 cron
+  而 startup 未獲 `apply_cron`→拒絕啟動（`bad_state`，不得靜默跳過對帳）。未注入
+  依賴的 `Scheduler` ＝純程序內互斥原語，僅供測試∕內部組件，生產服務不得直接使用。
 - `run_begin(name, priority, cost_class) -> Slot | Yielded`（C3）：
   優先級正典 `interactive(0) > manual(1) > scheduled(2)`，**同級 FIFO**；等待有界
   （`max_wait_s`，逾時→`slot_timeout`）；單程序模型下同時只有一個 holder；
