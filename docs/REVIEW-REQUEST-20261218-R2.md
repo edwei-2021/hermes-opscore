@@ -4,10 +4,10 @@
 > 交槽前重驗受理、生產配置（注册表＋L0）未完成 startup 一律擋（`not_started`）、
 > 有 cron 未給 apply_cron 拒絕啟動、重啟測改走生產配置。新證物測**未改一字**收錄
 > （sha256 `dd4b20e018b29d85…5ed69643`），4∕4 綠；全 suite 66 綠。
-> 覆核對象 pin：`6a857731c2f06b168ff7a155ec1c8bf1d2b9d97c`。
+> 覆核對象 pin：`1935022a477ffb4d355c13bfc00f2e9c84cbfe13`。
 
 **Pinned revision to review:**
-`edwei-2021/hermes-opscore@6a857731c2f06b168ff7a155ec1c8bf1d2b9d97c` (branch `main`)
+`edwei-2021/hermes-opscore@1935022a477ffb4d355c13bfc00f2e9c84cbfe13` (branch `main`)
 **Previous review:** `Hermes-L1-L2-L3-Closure-Review-2026-12-18` (pins `109e57b0…`;
 verdict: B2∕B3∕B4∕H1∕H2∕H3∕H4∕M1∕M2 **closed**; **B1 open** with four new admission probes).
 
@@ -36,7 +36,7 @@ event trace asserted `["admission_denied", "slot_begin", "slot_end"]` (zero old 
 ```bash
 git clone https://github.com/edwei-2021/hermes-opscore.git
 cd hermes-opscore
-git checkout --detach 6a857731c2f06b168ff7a155ec1c8bf1d2b9d97c
+git checkout --detach 1935022a477ffb4d355c13bfc00f2e9c84cbfe13
 python3 -m venv .venv && .venv/bin/python -m pip install -e '.[dev]'
 .venv/bin/python -m pytest tests -q                    # expected: 66 passed
 .venv/bin/python -m pytest tests/test_contract_gaps_r5.py -q   # expected: 4 passed
