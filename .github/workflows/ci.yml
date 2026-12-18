@@ -28,5 +28,5 @@ jobs:
           python -m build --wheel --outdir dist
           python -m venv .wheelenv
           if [ -d .wheelenv/bin ]; then VP=.wheelenv/bin/python; else VP=.wheelenv/Scripts/python.exe; fi
-          "$VP" -m pip install --quiet --no-deps dist/*.whl
+          "$VP" -m pip install --quiet dist/*.whl
           cd dist && "../$VP" "../tools/wheel_smoke.py"
