@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-opscore"
+version = "0.1.0"
+description = "L2 排程框架＋L3 交付框架（讓路/FSM/watchdog/路由單點定義）。SPEC 於 P4 定稿。"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+include = ["opscore*"]
