@@ -72,6 +72,9 @@
   `paused`／`breaker_open:<b>`／`breaker_give_up:<b>`／`l0_state_unavailable:<b>`…）。
   **交槽前重驗**（R5-B1）：排隊期間 L0 轉開∕任務被 pause 時，於取得空槽的瞬間
   重跑同一受理檢查，仍blocked→`Yielded(當下原因)`，不得發 Slot。
+  **佇列清理∕喚醒義務（覆核 R6）**：任何「未獲槽而離開佇列」的路徑（交槽拒批、
+  逾時）都在持鎖下完成移除並 `notify_all()`——被拒頭部不得滯留卡死
+  後續新工作；`is_idle()` 須如實反映佇列已空。
   **生產配置＝注册表＋L0 受理閘同時存在**：此配置下必須 `startup()` 成功才准受理，
   未啟動一律 `Yielded("not_started")`（R5-B1：對帳先於受理）；desired 面存在 cron
   而 startup 未獲 `apply_cron`→拒絕啟動（`bad_state`，不得靜默跳過對帳）。未注入

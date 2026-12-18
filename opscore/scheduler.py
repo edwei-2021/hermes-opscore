@@ -290,6 +290,10 @@ class Scheduler:
                     # 任務被 pause，仍發 Slot 即違反契約。
                     reason = self._admission_block(name, priority)
                     if reason:
+                        # 覆核 R6：被拒的頭部等待者必須**出佇列**並喚醒
+                        # 下一位，否則殭屍條目永久卡死佇列（slot_timeout）。
+                        heapq.heappop(self._waiters)
+                        self._cond.notify_all()
                         self.events.append(("admission_denied", name, reason))
                         return Yielded(name=name, reason=reason,
                                        waited_s=round(self._now() - t0, 3))
@@ -301,6 +305,9 @@ class Scheduler:
                 if remaining <= 0:
                     self._waiters.remove(tup)
                     heapq.heapify(self._waiters)
+                    # 覆核 R6：任何移除等待者的路徑都負有喚醒義務——
+                    # 逾時者若正佔頭部，移走後下一位必須立即被評估。
+                    self._cond.notify_all()
                     self.events.append(("slot_timeout", name))
                     return Yielded(name=name, reason="slot_timeout",
                                    waited_s=round(self._now() - t0, 3))
