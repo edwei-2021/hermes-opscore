@@ -23,6 +23,7 @@ jobs:
       - name: contract suite (own + external acceptance probes)
         run: python -m pytest tests -q
       - name: wheel smoke (error map shipped, clean-env install)
+        shell: bash
         run: |
           python -m pip install --quiet build
           python -m build --wheel --outdir dist
