@@ -1,12 +1,13 @@
-# routing.example.yaml — 路由表格式範本（真正的 routing.yaml 屬部署檔，不入庫）
-# 鐵律：ID 一律經環境變數名引用；任務碼只寫邏輯通道名。
+# routing.example.yaml — 路由表格式範本（正典＝SPEC v1 §5；真正的 routing.yaml 屬部署檔，不入庫）
+# 鐵律：ID 一律經環境變數名引用（to_env/whitelist_env）；任務碼只寫邏輯通道名。
+# CI 以 schemas/routing.schema.json 驗證本檔。
+version: 1
 channels:
   home:
-    platforms: [telegram]
-    to_env: HOMETG_ID            # 值放部署機環境，檔內不出現
-    whitelist_env: HOME_WHITELIST
+    platforms:
+      telegram: {to_env: HOMETG_ID, whitelist_env: HOME_WHITELIST}
   task_example:
-    platforms: [telegram, line]   # 雙投：TG 可帶附件；LINE 自動降級為文字通知
-    to_env: TASK_TG_ID
-    line_to_env: TASK_LINE_ID
-    whitelist_env: TASK_WHITELIST
+    platforms:
+      telegram: {to_env: TASK_TG_ID, whitelist_env: TASK_WHITELIST}
+      line: {to_env: TASK_LINE_ID}   # 雙投：TG 可帶附件；LINE 無附件→檔走 TG＋文字通知
+    mute: false
