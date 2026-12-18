@@ -1,193 +1,184 @@
-# hermes-opscore SPEC（草案 v1，待 Ed 准後才實作）
+# hermes-opscore SPEC（v2）
 
-層位：L2 排程（scheduler）＋ L3 投递（delivery）。下承 L1 datacore（不 import
-L0），上供 L5/L6 域層與任務 YAML。**本層中性：不出現任何域名∕站名∕真實 chat ID。**
+層位：L2 排程（scheduler）＋ L3 投递（delivery）。下承 L1 datacore（不 import L0），
+上供 L5/L6 域層與任務 YAML。**本層中性：不出現任何域名∕站名∕真實 chat ID。**
 
-> **v1 由來**：外部覆核（external-20261218）判 v0 `reject`，條件 O1–O4 全數採納：
-> O1 介面名稱∕契約對齊上游 REBUILD-PLAN §3.3/§3.4＋跨層錯誤映射；
-> O2 自有持久 journal∕outbox＋投放結果（receipt∕UNKNOWN）契約；
-> O3 路由檔單一表徵＋CI schema 驗證；O4 負路徑補完（通知不阻塞∕compaction∕型別化主防線）。
-> 對照表見 §9。
+> **v2 由來**：外部覆核第二輪（Hermes-Opscore-SPEC-v1-Core-Review-2026-12-18）。
+> Ed 核准的**重啟邊界**取代第一輪覆核較重的 outbox∕slot 恢復要求；R1∕R2 為範圍回收，
+> C1–C6 全數採納。**本文件取代 REBUILD-PLAN §3.0「journal 先行∕殭屍防呆」在 L2∕L3
+> 範圍的文字**（Ed 12-18 定案）。v1→v2 對照見 §9。
 
 ## 0. 鐵律
 
-1. **路由單點**：平台、chat ID、格式全部只存在于 `routing.yaml`（部署檔，不入庫）。
-   任務碼∕腳本∕函式預設值**禁止**出現路由參數或 ID 常數
-   ——教訓：tgwrap.sh 預設值繞過 router 造成告警誤投（12-09/12-10 事件）。
-   lint 定位見 §6（型別化∕唯一出口為主防線，掃碼為防衛縱深）。
-2. **不靜默改道**：目標解析不到∕白名單外∕平台不可用 → 拒送＋事件留痕，
-   **絕不**換個目標發了算數。
-3. **崩潰收尾**：FSM 每步轉移先寫 journal 再執行；重啟必依 journal 把未完成 run
-   收尾（成功∕失敗∕中斷三態之一），不准無聲消失。journal 正典見 §4。
-4. **讓路**：新請求＞排程（Ed 規則）。排程任務在 `run_slot` 內跑；讓路請求到達→
-   在下一個安全點（檢查點，非硬砍）讓出；讓路成本高的任務，讓路前先發「需等多久」
-   通知（通知經 L3；通知自身失敗照鐵律 9）。
-5. **外發閘門**：一切對外訊息必過 `compliance_gate`（白名單∕頻控∕cooldown 去重）；
-   內容合規判定在域層，本層只保證「閘门外一條都出不去」。
-6. **附件政策**（平台能力差異，寫死在一處）：TG 支援原生附件（MEDIA 路徑）；
-   LINE 無附件 → 檔改投 TG＋LINE 發文字通知（同一 Message 的雙投在路由層完成）。
-7. 本層不直接碰網路∕資料庫：投递 sender 是可注入的 transport（測試用假 transport）；
-   狀態持久化經本層 `JournalStore`（§4，可注入），L1 events 僅 best-effort 鏡像稽核。
-8. **UNKNOWN 不自動重發**（O2）：平台已接受但收執未落盤的投放，結果一律標
-   `UNKNOWN`，進對帳∕人工流程，**絕不**自動轉換成新一次發送。
-9. **通知不阻塞主流程**（O4）：讓路通知∕告警本身投放失敗（拒送∕延遲∕UNKNOWN）
-   → 記錄事件後照常繼續原動作；排程不得因自己的通知而死鎖。
+1. **路由單點**：平台∕chat ID∕格式只存在於 `routing.yaml`（部署檔不入庫；正典範例
+   `routing.example.yaml`＋`schemas/routing.schema.json`，CI 驗證）。任務碼∕腳本∕
+   預設值禁止出現路由參數或 ID 常數（tgwrap 教訓 12-09∕12-10）。防線分層見 §6。
+2. **不靜默改道**：目標解析不到∕白名單外∕平台不可用→拒送＋事件留痕，絕不換目標發。
+3. **重啟邊界（取代 v1 鐵律 3）**：重啟＝服務乾淨啟動並接受**新**工作。處理中∕未完成
+   工作隨程序終止而遺失，**不**回復舊 run∕舊 slot∕舊訊息。被中斷的投放可能永不送達、
+   且系統可能不知其是否被平台接受——這是刻意接受的極限。之後的排程∕使用者觸發都是
+   **新 run**，一律過當前的路由∕白名單∕頻控∕冷卻檢查。服務監督器（supervisor）負責
+   先停舊程序再起新程序（程序生命週期控制，非 slot 恢復）。
+4. **讓路**：新請求＞排程（Ed 規則）。排程任務在 run slot 內跑；讓路點＝任務宣告的
+   安全檢查點（checkpoint），非硬砍。讓路成本高的任務，讓路前先發「需等多久」通知
+   （通知失敗照鐵律 9）。
+5. **外發閘門（C1 強化）**：白名單為**必要件**——每個投放目標必宣稱 `whitelist_env`；
+   白名單∕頻控∕cooldown 的「判定＋預扣」共用**一把鎖**（單進程模型；多進程投放需改
+   共用原子儲存，不在本期）。缺∕空∕格式錯∕讀不到的政策＝**拒送**，零 transport 呼叫。
+6. **附件政策**：TG 支援原生附件；LINE 無附件→檔改投 TG＋LINE 發文字通知（雙投在
+   路由層展開）。
+7. **不直接碰網路∕資料庫**：投递经可注入 transport（測試用假 transport）；L0 狀態经
+   可注入 `L0StateReader` port（C2，不 import L0 套件）。
+8. **UNKNOWN 不自動重發**：投放結果不明（呼叫已開始後逾時∕斷線）→ 回 `UNKNOWN`，
+   本層∕呼叫端一律**不**自動重發。僅「確定未發生遠端副作用」的失敗（送出台階前拒送∕
+   連線前失敗）可安全重試。
+9. **通知不阻塞主流程**：讓路通知∕告警本身失敗（拒送∕延遲∕UNKNOWN）→記錄後照常
+   繼續原動作；排程不得因自己的通知而死鎖。
+10. **審計 fail-closed**：政策拒送與投放決定必留審計（JSONL）；**決定審計寫入失敗→
+    不得送出**（先審計、後 transport）。結果審計失敗→回执標 `audit_error`（既成事實
+    不回滾）。審計≠可重放：審計只是留痕。
 
-## 1. 錯誤正典（O1：跨層映射，版本化）
+## 1. 錯誤正典（跨層映射，`schemas/error_map.json`，version 1）
 
-局部碼：`route_unknown`／`target_forbidden`／`transport_down`／`slot_conflict`／
-`bad_state`／`bad_args`／`route_env_missing`／`journal_corrupt`。
-上層只准依全域四類（REBUILD-PLAN §3.0）決策；映射表＝`schemas/error_map.json`
-（`version: 1`），含可重試性∕`retry_after_s`：
-
-| 局部碼 | 全域類 | retryable | retry_after_s |
+| 局部碼 | 全域類 | retryable（呼叫端手動） | 備註 |
 |---|---|---|---|
-| `transport_down` | RETRY_AFTER | 是（進重試佇列） | 指數退避，上限 1h |
-| `target_forbidden` | DENY_POLICY | 否 | — |
-| `route_unknown` | DENY_POLICY | 否 | — |
-| `route_env_missing` | DENY_POLICY | 否（fail-closed，§5） | — |
-| `slot_conflict` | BLOCKED | 是 | 由持槽者心跳推算 |
-| `bad_state` | DATA_MISMATCH | 否 | — |
-| `bad_args` | DATA_MISMATCH | 否 | — |
-| `journal_corrupt` | DATA_MISMATCH | 否（拒啟動） | — |
+| `transport_down` | RETRY_AFTER | 是（僅確定無遠端副作用者） | 不回佇列，即時回呼 |
+| `transport_timeout` | —→`UNKNOWN` | 否（鐵律 8） | 結果不明 |
+| `target_forbidden` | DENY_POLICY | 否 | 白名單外∕政策缺∕空∕格式錯 |
+| `route_unknown` | DENY_POLICY | 否 | 頻道鍵未定義 |
+| `route_env_missing` | DENY_POLICY | 否 | env 未設定∕空白（啟動即拒） |
+| `whitelist_unreadable` | DENY_POLICY | 否 | 讀不到政策＝拒 |
+| `slot_timeout` | BLOCKED | 是 | 有界等待逾時 |
+| `l0_state_unavailable` | BLOCKED | 是（下次新 run 重讀） | 讀不到≠closed（C2） |
+| `bad_state` | DATA_MISMATCH | 否 | FSM 非法轉移 |
+| `bad_args` ∕ `message_invalid` | DATA_MISMATCH | 否 | 結構不符 message schema |
+| `audit_write_failed` | DATA_MISMATCH | 否（fail-closed，鐵律 10） | 決定審計失敗→未送 |
 
-## 2. L2 scheduler 介面（O1：名稱對齊上游計畫）
+上層只准依全域四類（REBUILD-PLAN §3.0）決策。
+
+## 2. L2 scheduler（程序內狀態；R2 範圍回收）
 
 - `task_register(name, cron, priority, bucket_tags[], entrypoint, config,
-  cost_class="cheap", notify=None)` → 任務註冊表（L6 YAML 匯入）→產生∕暫停
-  Hermes cron（不取代 cron）。`priority`∕`bucket_tags`∕`entrypoint`∕`config`
-  為上游正典；`cost_class`∕`notify` 為讓路策略擴充。
-- `task_pause(name, restore_note)`／`task_resume(name)`（O1）：暫停必記**原時程**
-  ＋備註，可逐支還原；程序重啟依 registry 還原暫停態（不擅自恢復）。
-  全停＝registry 全部 `task_pause`，一支不刪。
-- **L0 熔斷→冷卻**（O1）：排程器週期讀 L0 `state()`；桶熔斷→`bucket_tags` 相符的
-  任務自動轉 `COOLDOWN(until=retry_after)`；`retry_after=null`（protected 桶）→
-  冷卻至人工 `breaker_reset`。冷卻不排空轉。
-- `run_begin(name, priority, trace_id) -> Slot | Yielded`：佔用中依 `cost_class`
-  決定等待∕`slot_conflict`；讓路點＝檢查點。`slot.heartbeat()`／`slot.end(status, detail)`。
-- `preempt(name, reason)`：請求讓路；expensive 先發「預計等待」通知；
-  通知失敗照鐵律 9（記錄＋繼續讓路，不死鎖）。
-- `fsm_step(run_id, from_state, to_state, payload)`：journal 先行（§4
-  `append_if_version`），再回准。
-- `fsm_recover(run_id) -> recovery_plan`：依 journal 產出收尾動作清單（冪等）。
-- `watchdog_register(name, check_cmd, ok_pattern, alert_channel, cooldown_s)`：
-  通用看門狗規格（引擎化，不再一任務一 shell）；`watchdog_run(name, now=None)`
-  回 `ok|alert|suppressed`（cooldown 內同因重複→suppressed 並計數）。
-- `cooldown_state(name)` → 剩餘秒數∕被去重次數（除錯用）。
+  cost_class="cheap", notify=None)`／`task_pause(name, restore_note)`／`task_resume(name)`：
+  **註冊表＝期望狀態（desired state），是本層唯一持久物**（原子寫 JSON：tmp∕fsync∕rename）。
+  `task_pause` 必記原時程∕備註。重啟後**權威＝註冊表的期望狀態**；外部 cron 面只是投影：
+  啟動時冪等重算未來排程（對帳函式可注入），**不承諾 cron 與儲存的原子交易**（C5）。
+- **啟動序列（固定）**：載入∕驗證設定→初始化**空** runtime slot∕佇列→對帳未來 cron→
+  讀當前 L0 狀態→開始受理新工作。絕不回呼舊任務∕續舊 slot∕重發舊訊息。
+- `run_begin(name, priority, cost_class) -> Slot | Yielded`（C3）：
+  優先級正典 `interactive(0) > manual(1) > scheduled(2)`，**同級 FIFO**；等待有界
+  （`max_wait_s`，逾時→`slot_timeout`）；單程序模型下同時只有一個 holder；
+  `slot.checkpoint() -> bool`（False＝讓路請求已核准，任務應收尾）、
+  `slot.end(status)`（done∕failed∕yielded）。程序換代後 slot 全空，無跨重啟佔位∕世代令牌要求。
+- `preempt(name, reason, notify=None)`：對 expensive 任務先發「預計等待」通知；
+  通知例外∕被拒→記錄事件後照樣推進讓路（鐵律 9）。
+- FSM（程序內）：`IDLE→RUNNING→DONE|FAILED|YIELDED→(COOLDOWN)→IDLE`；
+  非法轉移→`bad_state`。**無 `fsm_recover`**（v1 刪除項）。
+- **L0 冷卻（C2，欄位正典）**：排程器经注入的 `L0StateReader`（`state_reader() -> dict`）
+  讀 L0；每桶 `breaker` 欄位正典＝L0 碼 `egressd/core.py`（`open`、`level`、
+  `open_until_in_s`、`protected`、`give_up`）。**任一所需桶 open∕讀取失敗∕桶不明→
+  擋新 run**（`l0_state_unavailable`／`breaker_open`）；`open_until_in_s` 視為**duration**，
+  到期後**重讀**才准行；`give_up`→等人工 reset；**讀不到絕不視為 closed**。
+- `watchdog_register(name, check, ok_pattern, alert_channel, cooldown_s)`（C5）：
+  `check` 只能是**信任註冊表內的 callable** 或 **argv 清單**（`shell=False`、
+  必有 timeout∕輸出上限）；`watchdog_run(name, now=None) -> ok|alert|suppressed`
+  （同因 cooldown 重複→suppressed 並計數）。告警只走邏輯頻道名→L3。
 
-## 3. L3 delivery 介面（O1：上層只見 `deliver`）
+## 3. L3 delivery（程序內；R1 範圍回收）
 
-`deliver(msg) -> receipt` ＝唯一對外入口；`route/render/send` 降為內部步驟。
+`deliver(msg) -> receipt` 於**當次呼叫內**完成：route→authorize→gate→transport→回結果。
+**無持久投放佇列、無 `pending_outbox()`、無跨重啟重試佇列、不重組舊訊息內容**（R1）。
 
-- **Message.v1**（`schemas/message.schema.json`，version=1）：
+- **Message.v1**（`schemas/message.schema.json`，已入庫）：
   `{schema_version, task_id, permanent_ids[], intent: info|alert|report|question,
-    channel, text, attachments: [{path, kind}], urgency}`
-  ——`channel`＝邏輯名（`home`／`task:<id>`／…），**不是** chat ID；
-  v0 的 `media_paths` 併入 `attachments`。舊形 dict 經 `Message.from_v0()` 適配
-  （只加欄位不改語意），適配層隨 L6 導入期後移除。
-- `route(msg) -> [PlanItem]`：依 routing.yaml（§5）展開 0..2 個投放計畫
-  （TG 附件＋LINE 文字＝雙 PlanItem）；`[]` 僅限 `mute: true`，缺定義→`route_unknown`。
-- `render(plan_item, msg) -> payload`：平台格式（TG Markdown／LINE 純文字降級）。
-- `send(plan_item, payload, transport)`：過 `gate_check`（白名單∕頻控∕cooldown）後
-  投放，全程落 `DeliveryAttempt`（§4）。
-- **receipt**（O1/O2）：`{attempt_id, plan_items: [{platform, target_hash, outcome,
-  platform_msg_id?, error?}], sent_at}`；outcome ∈ `SENT|FAILED|UNKNOWN|SUPPRESSED`
-  （SUPPRESSED＝cooldown 去重，計數）。
-- **重試佇列**（O1）：FAILED（retryable）→`PENDING→RETRYING(退避)→DEAD`；
-  DEAD 發告警（alert 類免重試，防環）；佇列與 §4 原子域同檔同交易。
+    channel, text, attachments: [{path, kind}], urgency}`；
+  `channel`＝邏輯鍵（見下），**不是** chat ID。
+- **頻道鍵正典（C4）**：`^[a-z0-9_]+$`（無大寫∕無冒號）；任務頻道編碼器
+  `task_<id>`＝`"task_" + id.lower() 後非 [a-z0-9_] 一律轉 "_"`。YAML 鍵∕範例∕訊息
+  同一格式；未定義鍵→`route_unknown` fail-closed。`mute: true` 仍是**唯一**合法空路由。
+- **白名單語意（C1）**：白名單＝「准哪些 `task_id` 經此頻道∕平台外發」的集合，
+  env 值逗號分隔；正規化＝逐條 strip∕lower；`*` ＝全准（仍需顯式宣告）。
+  缺 env∕空值∕格式錯∕讀不到→`target_forbidden`∕`whitelist_unreadable`，零 transport。
+- **判定∕預扣同鎖**：白名單成員＋頻控（capacity/window_s）＋內容雜湊 cooldown 去重，
+  在一次鎖持有內完成判定與額度預扣（並發兩送不得同耗一額度）。
+- `deliver` 逐項結果：`SENT`（含 `platform_msg_id`）∕`FAILED`（確定無遠端副作用）∕
+  `SUPPRESSED`（cooldown 重複）∕`UNKNOWN`（鐵律 8）。**回執含逐項 ID**；程序終止後
+  不要求可重組的回執持久化。呼叫端只准對「確定無遠端副作用」的失敗安全重試。
+- `render`：TG Markdown／LINE 純文字降級＋鐵律 6 附件政策。
+- 審計：投放決定**先行**落 JSONL（失敗→整批未送，`audit_write_failed`）。
 
-## 4. 持久 journal∕outbox（O2：本層自有，不託 L1 events）
+## 4. 持久化邊界（R1∕R2 回收後的最小集）
 
-**理由**：L1 events 是池事件流（append-only 稽核），無 compare-and-swap 條件寫∕
-待發佇列語意；FSM∕outbox 需要 run 狀態＋冷卻預訂＋外發意圖**同筆原子提交**。
-L1 仍作 best-effort 鏡像稽核（失敗不阻塞），本層 journal 為權威。
+持久物**只有**：任務註冊表∕期望暫停狀態（原子寫 JSON）。
+runtime slot∕FSM∕投放意圖∕回執＝程序內，死了就死了（鐵律 3）。
+審計 JSONL＝留痕 append-only（決定審計 fail-closed）。
+v1 的 WAL journal∕`append_if_version`∕outbox∕checkpoint 重放等價**全部移除**——
+若日後要更強的投放保證，另立里程碑重啟儲存契約（覆核同此立場）。
 
-`JournalStore`（可注入；預設 SQLite 單檔，WAL＋fsync）：
-- `append_if_version(run_id, expected_version, transition, idempotency_key) -> new_version`
-  ——版本不符→`bad_state`（併發∕幽靈寫入防護）；同 `idempotency_key` 重放→回原結果（冪等）。
-- `load(run_id) -> [transition]`
-- `pending_outbox() -> [DeliveryAttempt]`
-- **原子域**：run 狀態轉移＋冷卻預訂＋DeliveryAttempt 同一交易提交。
+## 5. 路由檔（v2）
 
-`DeliveryAttempt`（每 PlanItem 一條）：
-`{attempt_id, run_id?, plan_snapshot{platform, env 名, payload_hash},
-  state: INIT→SENT→RECEIPTED | FAILED | UNKNOWN, platform_msg_id?, updated_at}`
-- 崩潰在 SENT 後∕RECEIPTED 前＝`UNKNOWN`；啟動掃描 UNKNOWN→對帳：TG 端可查詢比對
-  （getUpdates∕message_id），比對不上→保持 UNKNOWN＋告警人工。
-  TG∕LINE **皆無平台冪等鍵**→防重複投放靠 gate 的內容雜湊＋收件者＋時間窗 cooldown。
-- **崩潰注入測例**（必測）：发送前殺／平台接受後殺／收執落盤後殺；
-  TG 成功＋LINE 失敗之部分投放（兩 PlanItem 各自獨立收斂）。
-
-**Compaction∕保留**（O4）：完成 run 留摘要∕末態，未完成 run 全留；
-checkpoint＝新檔 fsync→atomic rename；
-**不變式：replay(checkpoint∘suffix) == replay(全量)**（測例釘死）；
-checkpoint 寫入中途崩潰→舊 checkpoint 仍可用（測崩潰點）。
-
-## 5. 路由檔（O3：單一表徵＋schema 可執行）
-
-`routing.yaml`（部署檔不入庫；repo 內 `routing.example.yaml` 為唯一正典範例）：
+`routing.yaml`（部署檔不入庫）；正典範例 `routing.example.yaml`：
 
 ```yaml
 version: 1
 channels:
   home:
     platforms:
-      telegram: {to_env: TG_HOME_ID, whitelist_env: TG_HOME_WL}
-      line:     {to_env: LINE_HOME_ID}
+      telegram: {to_env: HOMETG_ID, whitelist_env: HOME_WHITELIST}
   task_example:
     platforms:
-      telegram: {to_env: TG_TASK_ID, whitelist_env: TG_TASK_WL}
+      telegram: {to_env: TASK_TG_ID, whitelist_env: TASK_WHITELIST,
+                 rate_capacity: 20, rate_window_s: 60, cooldown_s: 300}
+      line: {to_env: TASK_LINE_ID, whitelist_env: TASK_WHITELIST}
     mute: false
 ```
 
-- 欄位正典＝`to_env`／`whitelist_env`（**只有環境變數名**；ID 值零入庫，Ed 個資紅線）。
-  v0 的 `to` 廢除（O3 之兩套表徵問題就此收斂）。
-- `schemas/routing.schema.json` 制式化上形；**CI 以 schema 驗證 `routing.example.yaml`**（O3）。
-- 頻道鍵名與訊息邏輯名同格式（`task_example` ↔ `task:<id>` 規範一致）。
-- **環境變數解析在投放計畫提交前完成**（O4）：任何 `*_env` 未設定∕空白→
-  `route_env_missing` fail-closed，零投遞、無 fallback。
-- `route() -> []` **僅**限 `mute: true`（明確靜音＝合法零投放）；
-  頻道缺定義∕平台全缺→`route_unknown`（錯誤，不是空清單）。
+- `whitelist_env` 為 schema **必要件**（C1；v1 可選是漏洞）。
+- 頻道鍵 pattern 與 §3 編碼器一致（`^[a-z0-9_]+$`，C4）。
+- 選配（頻控∕去重）：`rate_capacity`／`rate_window_s`／`cooldown_s`。
+- CI：以 schema 驗證正例＋**已知非法反例**（`tests/fixtures/routing_bad.yaml`：
+  缺 whitelist_env∕to_env 灌 ID 形態→必須被拒）（C6）。
 
-## 6. lint∕守護分層（O4）
+## 6. lint∕守護分層（同 v1， unchanged）
 
-1. **主防線＝型別化**：`RoutingConfig` dataclass 只接受 env 名；構造時拒絕形如 ID 的
-   字面值（`-100\d{10}`、純長數字）→ 程式內不可能出現路由常數。
-2. **主防線＝唯一出口**：transport 只經私有 registry 取得；CI 掃 L3 以外直接 import
-   平台 SDK∕直連 HTTP 端點即紅。
-3. **防衛縱深＝scoped lint**：全 repo 原文掃 ID 形態，白名單限 `tests/fixtures/`
-   （假 ID）。知限：启发式（計算字串∕其他格式∕環境預設值可漏）——故不列為主保證。
+主防線＝型別化 `RoutingConfig`（構造拒 ID 形態字面值）＋唯一 transport registry；
+防衛縱深＝scoped lint（`-100\d{10}` 等形態，白名單限 `tests/fixtures/`，誠實標明启发式限制）。
 
-## 7. 測試覆蓋矩陣（v0 ∕ O2 ∕ O3 ∕ O4 全併入）
+## 7. 測試覆蓋矩陣（含覆核「Focused acceptance」全表）
 
 | 面 | 測例 |
 |---|---|
-| 路由 | schema 驗證範例檔；`mute` 空清單 vs `route_unknown`；env 缺→fail-closed 零投遞；雙投展開 |
-| 閘門 | 白名單外 `target_forbidden` 且**無任何投遞**；cooldown 去重∕到期重放∕SUPPRESSED 計數 |
-| FSM∕journal | 正常鏈；`bad_state`；`append_if_version` 併發衝突；崩潰重放三態收尾（冪等重跑）；compaction 重放等價∕checkpoint 崩潰點 |
-| run_slot | 佔用∕`slot_conflict`∕心跳續租∕死主自動回收 |
-| 讓路 | cheap 立即讓；expensive 先發通知（含「預計等待」文，假 transport 驗）；**通知被拒→照讓不死鎖**（O4） |
-| 投递 | 假 transport 成功→receipt；`transport_down` 不改道；TG 附件＋LINE 文字雙件序；TG 成功＋LINE 失敗部分投放；SENT 後崩潰→UNKNOWN 不自動重發（鐵律 8）；三崩潰點注入（O2） |
-| L0 冷卻 | 假 `state()` 熔斷→任務自動 COOLDOWN；`retry_after=null`→等人工 reset |
-| 錯誤映射 | `error_map.json` 與本∕上層局部碼一致性檢查（CI） |
-| 中性 | 全 repo 原文掃：無 `-100\d{10}`∕無純數字 target∕無域名詞 |
+| 重啟邊界 | 殺程序時佔用 slot＋曾嘗試投放→替身程序以**空** slot 受理新任務；不回呼舊 entrypoint∕不重發舊訊息 |
+| 期望狀態 | 重啟載入暫停設定→未來 cron 依期望狀態對帳；不恢復任何 active slot |
+| 白名單∕env | 缺 whitelist_env env∕target env 空白→零 transport＋穩定政策錯；政策拒的目標到不了 transport stub |
+| 額度鎖 | 併發兩送搶最後 1 額度→恰一成功（單進程模型） |
+| L0 適配 | 假 state 用**正典欄位**：closed 放行∕open 擋∕讀取失敗擋∕give_up 擋到人工∕多桶∕到期重讀放行 |
+| 投递結果 | 呼叫開始後逾時→UNKNOWN 且 transport 只被叫一次（無自動重發）；SENT∕FAILED（連不上，確定無副作用）∕SUPPRESSED 計數；TG＋LINE 部分成功各自獨立成項 |
+| 審計 | 決定審計寫入失敗→整批未送＋`audit_write_failed`；結果審計失敗→回执 audit_error |
+| slot∕讓路 | 優先級∕同級 FIFO∕有界等待 `slot_timeout`∕checkpoint 讓路；通知被拒→讓路照推進（不死鎖） |
+| FSM | 合法鏈；非法轉移 `bad_state`；無 recover API（刪除確認） |
+| watchdog | argv `shell=False`∕timeout∕輸出上限；同因重複 suppressed∕計數 |
+| schema∕中性 | 正例∕反例（C6）；全 repo 原文掃：無 `-100\d{10}`∕無 ID 形態 target∕無域名詞 |
 
-## 8. 已知未測（誠實清單，v1）
+## 8. 已知未測（誠實清單）
 
-- 真 TG∕LINE API 行為（限流∕長文截斷∕附件上限）＋**UNKNOWN 對帳在真平台的成功率**
-  ——上線後另立觀察期。
-- Hermes cron 匯入端整合（task_register→實際 crontab 生成器）於 L6 批次驗。
-- journal 檔損毀**修復**（只測拒啟動）。
-- 多程序同時跑 opscore（預設單寫者；跨機部署不在本期）。
+- 真 TG∕LINE API 行為（限流∕截斷∕附件上限）；UNKNOWN 的真實平台含義。
+- Hermes cron 匯入端整合（registry→實際 crontab 產生器）於 L6 批次驗。
+- 多程序∕多機投放（需共用原子儲存，本期明確排除）。
+- 崩潰視窗內「決定審計已寫∕transport 未完成」的留痕解讀依賴人工（刻意極限）。
 
-## 9. 版本∕O1–O4 採納對照
+## 9. 版本∕v1→v2 對照
 
-| 覆核項 | 採納位置 | 做法 |
-|---|---|---|
-| O1 介面∕契約對齊 | §1、§2、§3 | 上游名稱為正典（priority/bucket_tags/entrypoint/config、task_pause/resume、deliver→receipt、Message.v1）＋跨層錯誤映射表（含 retryable∕retry_after_s）＋L0 熔斷→冷卻寫進介面條款 |
-| O2 持久 journal∕結果契約 | §0-8、§3、§4 | 自有 JournalStore（append_if_version/load/pending_outbox，三態原子域）＋DeliveryAttempt＋UNKNOWN 政策（絕不自動重發）＋三崩潰點∕部分投放測例 |
-| O3 路由 schema 可執行 | §5 | 單一 `to_env` 表徵；CI schema 驗證範例檔；env 未解析 fail-closed；`[]` 僅 mute、其餘為錯誤 |
-| O4 負路徑∕lint 定位 | §0-9、§4、§6 | 通知不阻塞主流程；compaction 重放等價＋崩潰點測例；型別化∕唯一出口為主防線，scoped lint 降為防衛縱深（誠實標明启发式限制） |
+| 覆核項 | 處置 |
+|---|---|
+| R1（撤回持久 outbox 要求） | **採納**：刪 `pending_outbox()`∕持久重試佇列∕跨重啟重發；§3 改為呼叫內完成＋UNKNOWN 政策；後果（中斷訊息可能永不送達∕狀態不明）寫入鐵律 3 |
+| R2（撤回跨重啟 slot∕FSM 恢復） | **採納**：slot∕FSM 程序內；刪 `fsm_recover`∕世代令牌；暫停∕註冊期望狀態持久化（≠slot 恢復）；supervisor 先停舊再起新入文 |
+| C1 白名單必要件 | **採納**：schema 必要件＋缺∕空∕錯＝拒＋判定預扣同鎖＋白名單語意∕正規化成文 |
+| C2 L0 欄位錯 | **採納**：`L0StateReader` port＋正典欄位（open∕open_until_in_s∕protected∕give_up）＋讀不到＝擋＋到期重讀；已對 L0 碼 `core.py:1205-1208` 核實 |
+| C3 slot∕投放結果定義 | **採納**：優先級正典∕FIFO∕有界等待∕checkpoint；SENT∕FAILED∕SUPPRESSED∕UNKNOWN＋「僅確定無遠端副作用可重試」 |
+| C4 route 鍵慣例 | **採納**：`^[a-z0-9_]+$`＋`task_<id>` 編碼器；未定義鍵 fail-closed；mute 唯一空路由 |
+| C5 運作邊界 | **採納**：cron＝期望狀態投影、啟動冪等對帳、不承諾原子跨面；watchdog callable∕argv shell=False∕timeout∕輸出上限 |
+| C6 CI 可執行化 | **採納**：`error_map.json`∕`message.schema.json` 入庫（v1 只有規範引用沒有檔）；反例 fixture 入 CI；真 runtime 測入 CI |
 
-- v0（`655e901`）：草案，覆核判 reject（O1–O4）。
-- **v1（本版）**：待 Ed 逐條准駁 → 准後才開實作刀。
+- v0 `655e901` reject（O1–O4）→ v1 `04740a9`（採 O1–O4，但超範圍）→ **v2（本版）**。
+- 狀態：**Ed 已授權「可用部分直接併入、開始實作」**（12-18）。本 SPEC 即實作契約。

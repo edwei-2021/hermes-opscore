@@ -1,0 +1,26 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "hermes-opscore/message.schema.json",
+  "title": "Opscore Message.v1 (SPEC v2 §3)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "task_id", "intent", "channel", "text"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "task_id": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+    "permanent_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "intent": {"enum": ["info", "alert", "report", "question"]},
+    "channel": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+    "text": {"type": "string"},
+    "attachments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path"],
+        "properties": {"path": {"type": "string", "minLength": 1}, "kind": {"type": "string"}}
+      }
+    },
+    "urgency": {"enum": ["low", "normal", "high"]}
+  }
+}

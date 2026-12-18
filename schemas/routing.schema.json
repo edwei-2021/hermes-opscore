@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "hermes-opscore/routing.schema.json",
-  "title": "Opscore routing.yaml (v1, SPEC v1 §5)",
+  "title": "Opscore routing.yaml (v1 payload / SPEC v2 §5)",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "channels"],
@@ -10,7 +10,7 @@
     "channels": {
       "type": "object",
       "minProperties": 1,
-      "propertyNames": {"pattern": "^[a-z0-9_:.-]+$"},
+      "propertyNames": {"pattern": "^[a-z0-9_]+$"},
       "additionalProperties": {"$ref": "#/definitions/channel"}
     }
   },
@@ -32,16 +32,19 @@
     "platformTarget": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["to_env"],
+      "required": ["to_env", "whitelist_env"],
       "properties": {
         "to_env": {"$ref": "#/definitions/envName"},
-        "whitelist_env": {"$ref": "#/definitions/envName"}
+        "whitelist_env": {"$ref": "#/definitions/envName"},
+        "rate_capacity": {"type": "integer", "minimum": 1},
+        "rate_window_s": {"type": "number", "exclusiveMinimum": 0},
+        "cooldown_s": {"type": "number", "minimum": 0}
       }
     },
     "envName": {
       "type": "string",
       "pattern": "^[A-Z][A-Z0-9_]*$",
-      "description": "環境變數名；ID 值零入庫（政策紅線）"
+      "description": "環境變數名；ID 值零入庫（政策紅線）。C1：whitelist_env 為必要件"
     }
   }
 }

@@ -1,0 +1,9 @@
+# 反例 fixture（C6）：本檔必須被 routing.schema.json 拒絕。
+# 违规點（故意兩處，任一处即應拒）：
+#   1) telegram target 缺必要件 whitelist_env
+#   2) to_env 灌 ID 形態（不符 envName 樣式）
+version: 1
+channels:
+  task_bad:
+    platforms:
+      telegram: {to_env: "-1001234567890"}

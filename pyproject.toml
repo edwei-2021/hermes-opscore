@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hermes-opscore"
-version = "0.1.0"
-description = "L2 排程框架＋L3 交付框架（讓路/FSM/watchdog/路由單點定義）。SPEC v1 待 Ed 准後實作。"
+version = "0.2.0"
+description = "L2 排程框架＋L3 交付框架（SPEC v2：重啟邊界/白名單必要件/單進程 slot/UNKNOWN 政策）。已實作。"
 requires-python = ">=3.11"
 dependencies = ["PyYAML>=6"]
 

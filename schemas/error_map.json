@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "global_classes": ["RETRY_AFTER", "BLOCKED", "DENY_POLICY", "DATA_MISMATCH"],
+  "map": {
+    "transport_down":     {"class": "RETRY_AFTER",   "retryable": true,  "note": "僅確定無遠端副作用者可重試；不回佇列"},
+    "transport_timeout":  {"class": "DATA_MISMATCH", "retryable": false, "note": "結果＝UNKNOWN，絕不自動重發（SPEC 鐵律 8）"},
+    "target_forbidden":   {"class": "DENY_POLICY",   "retryable": false},
+    "route_unknown":      {"class": "DENY_POLICY",   "retryable": false},
+    "route_env_missing":  {"class": "DENY_POLICY",   "retryable": false, "note": "啟動∕路由 fail-closed"},
+    "whitelist_unreadable": {"class": "DENY_POLICY", "retryable": false},
+    "slot_timeout":       {"class": "BLOCKED",       "retryable": true,  "retry_after_s": "由持槽者剩餘预估推算，無從推算則給固定小值"},
+    "l0_state_unavailable": {"class": "BLOCKED",     "retryable": true,  "note": "下次新 run 重讀；讀不到≠closed"},
+    "bad_state":          {"class": "DATA_MISMATCH", "retryable": false},
+    "bad_args":           {"class": "DATA_MISMATCH", "retryable": false},
+    "message_invalid":    {"class": "DATA_MISMATCH", "retryable": false},
+    "audit_write_failed": {"class": "DATA_MISMATCH", "retryable": false, "note": "決定審計失敗→未送（SPEC 鐵律 10）"}
+  }
+}
