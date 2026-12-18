@@ -1,7 +1,5 @@
-"""程序級重啟證據（覆核 0527262-B1）：舊程序被真信號終止，新程序空槽受理新活。"""
+"""程序級重啟證據（覆核 0527262-B1）：舊程序被真殺掉，新程序空槽受理新活。"""
 import json
-import os
-import signal
 import subprocess
 import sys
 import time
@@ -40,7 +38,7 @@ def test_old_process_killed_new_process_accepts_new_work(tmp_path):
             time.sleep(0.05)
         assert m1.exists(), "舊程序未起槽"
     finally:
-        os.kill(child.pid, signal.SIGKILL)
+        child.kill()   # POSIX＝SIGKILL∕Windows＝TerminateProcess（跨平台殺）
         child.wait(timeout=10)
     r = subprocess.run([sys.executable, "-c", CHILD_NEW, str(m2)], timeout=60)
     assert r.returncode == 0
