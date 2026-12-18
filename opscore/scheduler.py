@@ -217,11 +217,26 @@ class Scheduler:
         self._registry = registry
         self._state_reader = state_reader
         self._required_buckets = tuple(required_buckets)
+        # 覆核 R5-B1：生產配置＝注册表＋L0 受理閘同時存在；此配置下
+        # 必須 startup() 成功（含 cron 對帳）才准受理，否則一律 Yielded。
+        self._production = (registry is not None
+                            and (state_reader is not None
+                                 or self._required_buckets))
+        self._started = False
 
     def startup(self, apply_cron=None):
         """啟動閘（SPEC §2 順序）：註冊表已在构造時驗證；此处對帳未來 cron，
-        再讀一次 L0 回報現況。回 {\"cron_reconciled\", \"l0_block\"}。
-        L0 開∕讀不到不阻擋程序啟動（生命週期控制），但 run_begin 會擋新 run。"""
+        再讀一次 L0 回報現況。回 {"cron_reconciled", "l0_block"}。
+        L0 開∕讀不到不阻擋程序啟動（生命週期控制），但 run_begin 會擋新 run。
+        覆核 R5-B1：desired 面存在 cron 卻未給 apply_cron＝對帳階段缺失，
+        拒絕啟動（不得靜默跳過）；啟動成功後生產配置才准受理。"""
+        if (self._registry is not None and apply_cron is None
+                and any(t.get("cron")
+                        for t in self._registry.tasks.values())):
+            raise OpscoreError(
+                "bad_state",
+                "desired 面有 cron：startup 必須提供 apply_cron 完成對帳"
+                "（覆核 R5-B1：對帳先於受理，不得靜默跳過）")
         reconciled = False
         if self._registry is not None and apply_cron is not None:
             self._registry.reconcile_cron(apply_cron)
@@ -230,6 +245,7 @@ class Scheduler:
         if self._state_reader is not None:
             l0_block = new_run_block_reason(self._required_buckets,
                                             self._state_reader)
+        self._started = True
         return {"cron_reconciled": reconciled, "l0_block": l0_block}
 
     def _admission_block(self, name, priority):
@@ -251,6 +267,10 @@ class Scheduler:
             raise OpscoreError("bad_args", f"priority 非法 {priority!r}")
         if cost_class not in ("cheap", "expensive"):
             raise OpscoreError("bad_args", f"cost_class 非法 {cost_class!r}")
+        if self._production and not self._started:
+            # 覆核 R5-B1：生產配置未經歷成功 startup（cron 對帳先於受理）。
+            self.events.append(("admission_denied", name, "not_started"))
+            return Yielded(name=name, reason="not_started", waited_s=0.0)
         blocked = self._admission_block(name, priority)
         if blocked:
             self.events.append(("admission_denied", name, blocked))
@@ -266,6 +286,13 @@ class Scheduler:
             heapq.heappush(self._waiters, tup)
             while True:
                 if self._owner is None and self._waiters[0][2] is waiter:
+                    # 覆核 R5-B1：交槽前重驗受理——排隊期間 L0 轉開∕
+                    # 任務被 pause，仍發 Slot 即違反契約。
+                    reason = self._admission_block(name, priority)
+                    if reason:
+                        self.events.append(("admission_denied", name, reason))
+                        return Yielded(name=name, reason=reason,
+                                       waited_s=round(self._now() - t0, 3))
                     heapq.heappop(self._waiters)
                     self._owner = Slot(self, name, priority, cost_class)
                     self.events.append(("slot_begin", name, priority))
