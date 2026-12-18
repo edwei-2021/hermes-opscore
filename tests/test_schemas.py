@@ -63,7 +63,7 @@ def test_message_schema_roundtrip():
 
 
 def test_error_map_covers_spec_codes():
-    m = _load(ROOT / "schemas" / "error_map.json")["map"]
+    m = _load(ROOT / "opscore" / "error_map.json")["map"]
     for code in ("transport_down", "target_forbidden", "route_unknown",
                  "route_env_missing", "whitelist_unreadable", "slot_timeout",
                  "l0_state_unavailable", "bad_state", "bad_args",

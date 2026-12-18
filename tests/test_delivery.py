@@ -132,7 +132,7 @@ def test_result_audit_failure_flags_receipt(tmp_path):
 
         def emit(self, kind, **f):
             self.n += 1
-            if self.n > 1:
+            if kind == "delivery_result":  # 只讓「結果」審計失敗
                 raise OpscoreError("audit_write_failed", "disk gone")
 
     tg = FakeTransport()
@@ -177,3 +177,16 @@ def test_message_validation():
         with pytest.raises(OpscoreError) as ei:
             Message.from_dict(bad)
         assert ei.value.code == "message_invalid"
+
+
+def test_token_release_only_frees_own_reservation():
+    """release 只認自己的 token：舊 token 不得誤釋新佔用（覆核 H1）。"""
+    tgt = PlatformTarget("telegram", "T", "tgt", frozenset({"t1"}), cooldown_s=999)
+    gate = Gate(now=lambda: 100.0)
+    v1, _r1, tok1 = gate.check_and_reserve("t1", "ch", tgt, "h")
+    assert v1 == "allow"
+    assert gate.release(tok1) is True
+    _v2, _r2, tok2 = gate.check_and_reserve("t1", "ch", tgt, "h")
+    assert gate.release(tok1) is False          # 舊 token 作廢
+    v3, r3, _t3 = gate.check_and_reserve("t1", "ch", tgt, "h")
+    assert (v3, r3) == ("suppressed", "cooldown")  # tok2 佔用仍有效

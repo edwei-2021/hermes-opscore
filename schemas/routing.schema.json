@@ -22,7 +22,6 @@
       "properties": {
         "platforms": {
           "type": "object",
-          "minProperties": 1,
           "propertyNames": {"enum": ["telegram", "line"]},
           "additionalProperties": {"$ref": "#/definitions/platformTarget"}
         },

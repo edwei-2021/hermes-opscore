@@ -1,24 +1,32 @@
 name: ci
 on:
-  push:
-  pull_request:
+  push: {}
+  pull_request: {}
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install
+      - name: install
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-      - name: Import check
-        run: python -c "import opscore; print(opscore.__version__)"
-      - name: Tests
-        timeout-minutes: 10
+      - name: contract suite (own + external acceptance probes)
         run: python -m pytest tests -q
+      - name: wheel smoke (error map shipped, clean-env install)
+        run: |
+          python -m pip install --quiet build
+          python -m build --wheel --outdir dist
+          python -m venv .wheelenv
+          if [ -d .wheelenv/bin ]; then VP=.wheelenv/bin/python; else VP=.wheelenv/Scripts/python.exe; fi
+          "$VP" -m pip install --quiet --no-deps dist/*.whl
+          cd dist && "../$VP" "../tools/wheel_smoke.py"

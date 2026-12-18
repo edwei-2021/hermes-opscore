@@ -3,7 +3,14 @@
 - 優先級正典 interactive(0) > manual(1) > scheduled(2)，同級 FIFO；有界等待→Yielded。
 - 讓路點＝slot.checkpoint()；expensive 讓路前先發通知，通知失敗照推進（鐵律 9）。
 - 無 fsm_recover∕無跨重啟佔位：新程序＝空 slot（啟動受理新工作）。
+- 受理閘（覆核 0527262-B1）：接了 registry∕state_reader 的 Scheduler 在每次
+  **新 run** 前檢查 paused（只擋 scheduled；manual∕interactive 明確放行——
+  暫停語意＝停自動排程，不擋人手）與 L0 桶（擋所有新 run）；未接依賴的
+  Scheduler ＝純程序內互斥原語，生產服務必須用接好依賴的實例。
+- 註冊表交易性（覆核 0527262-B3）：改的是深拷貝副本，序列化＋原子替換成功後
+  才切換權威；載入時全量驗證型別，畸形期望狀態拒絕啟動。
 """
+import copy
 import heapq
 import itertools
 import json
@@ -14,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import OpscoreError
+from .l0 import new_run_block_reason
 
 PRIORITY = {"interactive": 0, "manual": 1, "scheduled": 2}
 _TRANSITIONS = {
@@ -39,8 +47,46 @@ class FSM:
         return new
 
 
+def _bad(detail):
+    raise OpscoreError("bad_args", detail)
+
+
+def _validate_tasks(raw):
+    """載入正字（覆核 0527262-B3）：任何型別不符→bad_args，拒絕啟動。"""
+    if not isinstance(raw, dict):
+        _bad(f"tasks 需映射，得到 {type(raw).__name__}")
+    for name, t in raw.items():
+        if not isinstance(name, str) or not name:
+            _bad(f"任務名需非空字串：{name!r}")
+        if not isinstance(t, dict):
+            _bad(f"任務 {name}: entry 需映射")
+        if not isinstance(t.get("paused"), bool):
+            _bad(f"任務 {name}: paused 需布爾值，得到 {t.get('paused')!r}")
+        cron = t.get("cron")
+        if cron is not None and not isinstance(cron, str):
+            _bad(f"任務 {name}: cron 需字串或 None")
+        prio = t.get("priority", "scheduled")
+        if prio not in PRIORITY:
+            _bad(f"任務 {name}: priority 非法 {prio!r}")
+        cost = t.get("cost_class", "cheap")
+        if cost not in ("cheap", "expensive"):
+            _bad(f"任務 {name}: cost_class 非法 {cost!r}")
+        tags = t.get("bucket_tags", [])
+        if not isinstance(tags, list) or not all(isinstance(x, str) for x in tags):
+            _bad(f"任務 {name}: bucket_tags 需字串清單")
+        if not isinstance(t.get("config", {}), dict):
+            _bad(f"任務 {name}: config 需映射")
+        hist = t.get("paused_history", [])
+        if not isinstance(hist, list):
+            _bad(f"任務 {name}: paused_history 需清單")
+        for h in hist:
+            if not isinstance(h, dict) or not isinstance(h.get("ts"), (int, float)) \
+                    or isinstance(h.get("ts"), bool):
+                _bad(f"任務 {name}: paused_history 條目需含數值 ts")
+
+
 class TaskRegistry:
-    """期望狀態（desired state）＝本層唯一持久物（原子寫 JSON）。"""
+    """期望狀態（desired state）＝本層唯一持久物（驗證＋原子寫 JSON）。"""
 
     _PERSIST = ("cron", "priority", "bucket_tags", "paused", "paused_history",
                 "config", "cost_class")
@@ -53,40 +99,62 @@ class TaskRegistry:
         if self.path.exists():
             try:
                 with open(self.path, encoding="utf-8") as f:
-                    self.tasks = json.load(f)["tasks"]
-            except (OSError, ValueError, KeyError) as e:
-                raise OpscoreError("bad_args", f"任務註冊表不可讀：{e}")
+                    doc = json.load(f)
+                raw = doc["tasks"]
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                _bad(f"任務註冊表不可讀：{e}")
+            _validate_tasks(raw)   # 語法合法但型別錯→拒絕啟動（覆核 B3）
+            self.tasks = raw
+
+    # ---- 寫路徑：副本→原子持久→成功才切換權威（覆核 B3） ----------------
+    def _commit(self, candidate):
+        payload = json.dumps(
+            {"tasks": {n: {k: v for k, v in t.items() if k in self._PERSIST}
+                       for n, t in candidate.items()}},
+            ensure_ascii=False)
+        tmp = self.path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)   # 失敗→拋 OSError，self.tasks 原封不動
+        self.tasks = candidate
 
     def register(self, name, cron=None, priority="scheduled", bucket_tags=(),
                  entrypoint=None, config=None, cost_class="cheap", notify=None):
         if priority not in PRIORITY:
-            raise OpscoreError("bad_args", f"priority 非法 {priority!r}")
+            _bad(f"priority 非法 {priority!r}")
+        if cost_class not in ("cheap", "expensive"):
+            _bad(f"cost_class 非法 {cost_class!r}")
         with self._lock:
-            entry = self.tasks.setdefault(
-                name, {"paused": False, "paused_history": []})
+            candidate = copy.deepcopy(self.tasks)
+            entry = candidate.setdefault(name, {"paused": False,
+                                                "paused_history": []})
             entry.update({"cron": cron, "priority": priority,
                           "bucket_tags": list(bucket_tags),
                           "config": dict(config or {}), "cost_class": cost_class})
+            self._commit(candidate)  # 持久成功後才认領
             self._callables[name] = {"entrypoint": entrypoint, "notify": notify}
-            self._save_locked()
 
     def pause(self, name, restore_note=""):
         with self._lock:
-            t = self._get_locked(name)
+            candidate = copy.deepcopy(self.tasks)
+            t = self._get_in(candidate, name)
             t["paused"] = True
             t["paused_history"].append({"ts": round(time.time(), 3),
                                         "cron": t.get("cron"),
                                         "note": restore_note})
-            self._save_locked()
+            self._commit(candidate)
 
     def resume(self, name):
         with self._lock:
-            self._get_locked(name)["paused"] = False
-            self._save_locked()
+            candidate = copy.deepcopy(self.tasks)
+            self._get_in(candidate, name)["paused"] = False
+            self._commit(candidate)
 
     def get(self, name):
         with self._lock:
-            return dict(self._get_locked(name))
+            return copy.deepcopy(self._get_in(self.tasks, name))
 
     def desired_schedule(self):
         with self._lock:
@@ -102,23 +170,12 @@ class TaskRegistry:
         for name, cron in snapshot.items():
             apply_fn(name, cron)
 
-    def _get_locked(self, name):
-        t = self.tasks.get(name)
+    @staticmethod
+    def _get_in(tasks, name):
+        t = tasks.get(name)
         if t is None:
-            raise OpscoreError("bad_args", f"未註冊任務 {name!r}")
+            _bad(f"未註冊任務 {name!r}")
         return t
-
-    def _save_locked(self):
-        payload = json.dumps(
-            {"tasks": {n: {k: v for k, v in t.items() if k in self._PERSIST}
-                       for n, t in self.tasks.items()}},
-            ensure_ascii=False)
-        tmp = self.path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.path)
 
 
 class Slot:
@@ -148,7 +205,8 @@ class Yielded:
 
 
 class Scheduler:
-    def __init__(self, max_wait_s=30.0, now=time.monotonic):
+    def __init__(self, max_wait_s=30.0, now=time.monotonic,
+                 registry=None, state_reader=None, required_buckets=()):
         self.max_wait_s = max_wait_s
         self._now = now
         self._cond = threading.Condition()
@@ -156,6 +214,36 @@ class Scheduler:
         self._waiters = []  # heap of (prio, seq, waiter dict)
         self._seq = itertools.count()
         self.events = []
+        self._registry = registry
+        self._state_reader = state_reader
+        self._required_buckets = tuple(required_buckets)
+
+    def startup(self, apply_cron=None):
+        """啟動閘（SPEC §2 順序）：註冊表已在构造時驗證；此处對帳未來 cron，
+        再讀一次 L0 回報現況。回 {\"cron_reconciled\", \"l0_block\"}。
+        L0 開∕讀不到不阻擋程序啟動（生命週期控制），但 run_begin 會擋新 run。"""
+        reconciled = False
+        if self._registry is not None and apply_cron is not None:
+            self._registry.reconcile_cron(apply_cron)
+            reconciled = True
+        l0_block = None
+        if self._state_reader is not None:
+            l0_block = new_run_block_reason(self._required_buckets,
+                                            self._state_reader)
+        return {"cron_reconciled": reconciled, "l0_block": l0_block}
+
+    def _admission_block(self, name, priority):
+        """每次新 run 的受理檢查；回原因碼或 None。"""
+        if self._registry is not None and priority == "scheduled":
+            entry = self._registry.tasks.get(name)
+            if entry is not None and entry.get("paused"):
+                return "paused"
+        if self._state_reader is not None:
+            reason = new_run_block_reason(self._required_buckets,
+                                          self._state_reader)
+            if reason:
+                return reason
+        return None
 
     def run_begin(self, name, priority="scheduled", cost_class="cheap",
                   max_wait_s=None):
@@ -163,6 +251,10 @@ class Scheduler:
             raise OpscoreError("bad_args", f"priority 非法 {priority!r}")
         if cost_class not in ("cheap", "expensive"):
             raise OpscoreError("bad_args", f"cost_class 非法 {cost_class!r}")
+        blocked = self._admission_block(name, priority)
+        if blocked:
+            self.events.append(("admission_denied", name, blocked))
+            return Yielded(name=name, reason=blocked, waited_s=0.0)
         wait = self.max_wait_s if max_wait_s is None else float(max_wait_s)
         t0 = self._now()
         deadline = t0 + wait

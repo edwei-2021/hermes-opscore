@@ -167,3 +167,49 @@ def test_watchdog_pattern_timeout_and_callable():
     assert wd.run("slow") == "alert"             # timeout→視為未活
     wd.register("fn", lambda: False, alert_channel="home", cooldown_s=0)
     assert wd.run("fn") == "alert"
+
+
+# ---- 受理閘（覆核 0527262-B1） -------------------------------------------
+def test_admission_paused_blocks_scheduled_only(tmp_path):
+    reg = TaskRegistry(tmp_path / "t.json")
+    reg.register("job", cron="0 7 * * *")
+    reg.pause("job")
+    sch = Scheduler(registry=reg)
+    y = sch.run_begin("job", priority="scheduled")
+    assert getattr(y, "reason", None) == "paused"
+    s = sch.run_begin("job", priority="manual")   # 人手明確放行（SPEC §2）
+    assert hasattr(s, "checkpoint")
+    s.end("done")
+
+
+def test_admission_l0_blocks_every_priority():
+    st = {"b": {"breaker": {"open": True, "give_up": False, "level": 1}}}
+    sch = Scheduler(state_reader=lambda: st, required_buckets=("b",))
+    y = sch.run_begin("job", priority="interactive")
+    assert getattr(y, "reason", None) == "breaker_open:b"
+    st["b"]["breaker"]["open"] = False
+    s = sch.run_begin("job", priority="interactive")
+    assert hasattr(s, "checkpoint")
+    s.end("done")
+
+
+def test_startup_reconciles_future_cron_then_reads_l0(tmp_path):
+    reg = TaskRegistry(tmp_path / "t.json")
+    reg.register("job", cron="0 7 * * *")
+    reg.register("off", cron="0 8 * * *")
+    reg.pause("off")
+    applied = {}
+    sch = Scheduler(registry=reg, state_reader=lambda: {}, required_buckets=())
+    info = sch.startup(apply_cron=lambda n, c: applied.__setitem__(n, c))
+    assert applied == {"job": "0 7 * * *", "off": None}
+    assert info["cron_reconciled"] is True
+
+
+def test_watchdog_output_cap_bounds_reads(tmp_path):
+    big = tmp_path / "big.py"
+    big.write_text("import sys\nsys.stdout.write('x' * 5_000_000)\n",
+                   encoding="utf-8")
+    wd = Watchdog(timeout_s=15, max_output=1000)
+    wd.register("cap", [__import__("sys").executable, str(big)],
+                ok_pattern="x{1001}")   # 截到 1000 bytes→樣式必不中
+    assert wd.run("cap") == "alert"     # 5MB 輸出只讀進 1000 bytes（記憶體有界）

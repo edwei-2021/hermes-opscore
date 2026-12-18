@@ -5,6 +5,7 @@
 - to_env∕whitelist_env 只准環境變數名（^[A-Z][A-Z0-9_]*$）→ID 字面值構造不出來。
 - 頻道鍵 ^[a-z0-9_]+$（C4）；未定義鍵 route() 回 route_unknown。
 """
+import math
 import re
 
 import yaml
@@ -70,14 +71,23 @@ class RoutingConfig:
         for name, ch in doc["channels"].items():
             if not isinstance(name, str) or not KEY_RE.match(name):
                 raise OpscoreError("bad_args", f"頻道鍵不合法 {name!r}（C4: ^[a-z0-9_]+$）")
-            if not isinstance(ch, dict) or not isinstance(ch.get("platforms"), dict) \
-                    or not ch["platforms"]:
-                raise OpscoreError("bad_args", f"頻道 {name}: 需 platforms 非空")
+            if not isinstance(ch, dict):
+                raise OpscoreError("bad_args", f"頻道 {name}: 需映射")
+            extra_ch = set(ch) - {"platforms", "mute"}
+            if extra_ch:
+                raise OpscoreError("bad_args", f"頻道 {name}: 未知欄位 {sorted(extra_ch)}")
+            mute = ch.get("mute", False)
+            if not isinstance(mute, bool):  # 覆核 0527262-H4："false" 字串≠True
+                raise OpscoreError("bad_args", f"頻道 {name}: mute 需布爾值 {mute!r}")
+            plats_doc = ch.get("platforms")
+            if not isinstance(plats_doc, dict):
+                raise OpscoreError("bad_args", f"頻道 {name}: 需 platforms 映射")
+            if not plats_doc and not mute:  # 空路由只准 mute:true（SPEC §3）
+                raise OpscoreError("bad_args", f"頻道 {name}: 非 mute 頻道需至少一個平台")
             plats = {}
-            for platform, t in ch["platforms"].items():
+            for platform, t in plats_doc.items():
                 plats[platform] = cls._target(name, platform, t, environ)
-            channels[name] = Channel(name=name, mute=bool(ch.get("mute", False)),
-                                     platforms=plats)
+            channels[name] = Channel(name=name, mute=mute, platforms=plats)
         return cls(channels)
 
     @staticmethod
@@ -95,15 +105,21 @@ class RoutingConfig:
             v = t.get(key)
             if not isinstance(v, str) or not ENV_NAME_RE.match(v):
                 bad(f"{key} 需為環境變數名（^[A-Z][A-Z0-9_]*$，拒 ID 形態）：{v!r}")
-        for key in ("rate_capacity", "rate_window_s", "cooldown_s"):
+        for key in ("rate_capacity",):  # 整數正字（覆核 0527262-H4：1.9 拒、bool 拒）
             v = t.get(key)
-            if v is not None and not isinstance(v, (int, float)):
-                bad(f"{key} 需為數字")
-        if t.get("rate_capacity") is not None and int(t["rate_capacity"]) < 1:
-            bad("rate_capacity >= 1")
-        if t.get("rate_window_s") is not None and float(t["rate_window_s"]) <= 0:
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+                bad(f"{key} 需整數 {v!r}")
+            if v is not None and v < 1:
+                bad("rate_capacity >= 1")
+        for key in ("rate_window_s", "cooldown_s"):  # 有限實數
+            v = t.get(key)
+            if v is not None:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                        or not math.isfinite(v):
+                    bad(f"{key} 需有限數字 {v!r}")
+        if t.get("rate_window_s") is not None and t["rate_window_s"] <= 0:
             bad("rate_window_s > 0")
-        if t.get("cooldown_s") is not None and float(t["cooldown_s"]) < 0:
+        if t.get("cooldown_s") is not None and t["cooldown_s"] < 0:
             bad("cooldown_s >= 0")
         raw = environ.get(t["to_env"])
         if raw is None or not str(raw).strip():

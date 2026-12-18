@@ -14,3 +14,6 @@ dev = ["pytest>=8", "jsonschema>=4"]
 
 [tool.setuptools.packages.find]
 include = ["opscore*"]
+
+[tool.setuptools.package-data]
+opscore = ["error_map.json"]

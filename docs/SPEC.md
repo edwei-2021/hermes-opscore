@@ -38,7 +38,7 @@
     不得送出**（先審計、後 transport）。結果審計失敗→回执標 `audit_error`（既成事實
     不回滾）。審計≠可重放：審計只是留痕。
 
-## 1. 錯誤正典（跨層映射，`schemas/error_map.json`，version 1）
+## 1. 錯誤正典（跨層映射，`opscore/error_map.json`——隨套件分發，version 1）
 
 | 局部碼 | 全域類 | retryable（呼叫端手動） | 備註 |
 |---|---|---|---|
@@ -65,6 +65,12 @@
   啟動時冪等重算未來排程（對帳函式可注入），**不承諾 cron 與儲存的原子交易**（C5）。
 - **啟動序列（固定）**：載入∕驗證設定→初始化**空** runtime slot∕佇列→對帳未來 cron→
   讀當前 L0 狀態→開始受理新工作。絕不回呼舊任務∕續舊 slot∕重發舊訊息。
+- **受理閘（實作正典，覆核 0527262-B1）**：`Scheduler(registry=…, state_reader=…,
+  required_buckets=…)`＋`startup(apply_cron)` 是唯一生產路徑。`run_begin` 對**每次新
+  run** 先過受理檢查：paused **只擋 scheduled**（暫停語意＝停自動排程；manual∕
+  interactive 明確放行）；L0 桶∕畸形∕讀不到**擋所有新 run**（回 `Yielded`，原因碼
+  `paused`／`breaker_open:<b>`／`l0_state_unavailable:<b>`…）。未注入依賴的
+  `Scheduler` ＝純程序內互斥原語，僅供測試∕內部組件，生產服務不得直接使用。
 - `run_begin(name, priority, cost_class) -> Slot | Yielded`（C3）：
   優先級正典 `interactive(0) > manual(1) > scheduled(2)`，**同級 FIFO**；等待有界
   （`max_wait_s`，逾時→`slot_timeout`）；單程序模型下同時只有一個 holder；
@@ -78,7 +84,8 @@
   讀 L0；每桶 `breaker` 欄位正典＝L0 碼 `egressd/core.py`（`open`、`level`、
   `open_until_in_s`、`protected`、`give_up`）。**任一所需桶 open∕讀取失敗∕桶不明→
   擋新 run**（`l0_state_unavailable`／`breaker_open`）；`open_until_in_s` 視為**duration**，
-  到期後**重讀**才准行；`give_up`→等人工 reset；**讀不到絕不視為 closed**。
+  到期後**重讀**才准行；`give_up`→等人工 reset；**讀不到∕畸形一律不視為 closed**——
+  `breaker` 需為映射且 `open`∕`give_up` 為布爾值，缺欄∕型錯→`l0_state_unavailable:<bucket>`。
 - `watchdog_register(name, check, ok_pattern, alert_channel, cooldown_s)`（C5）：
   `check` 只能是**信任註冊表內的 callable** 或 **argv 清單**（`shell=False`、
   必有 timeout∕輸出上限）；`watchdog_run(name, now=None) -> ok|alert|suppressed`
@@ -95,17 +102,25 @@
   `channel`＝邏輯鍵（見下），**不是** chat ID。
 - **頻道鍵正典（C4）**：`^[a-z0-9_]+$`（無大寫∕無冒號）；任務頻道編碼器
   `task_<id>`＝`"task_" + id.lower() 後非 [a-z0-9_] 一律轉 "_"`。YAML 鍵∕範例∕訊息
-  同一格式；未定義鍵→`route_unknown` fail-closed。`mute: true` 仍是**唯一**合法空路由。
+  同一格式；未定義鍵→`route_unknown` fail-closed。`mute: true` 仍是**唯一**合法空路由
+  （muted 頻道准 `platforms: {}`；schema∕runtime 一致，非 mute 頻道需至少一個平台）。
 - **白名單語意（C1）**：白名單＝「准哪些 `task_id` 經此頻道∕平台外發」的集合，
   env 值逗號分隔；正規化＝逐條 strip∕lower；`*` ＝全准（仍需顯式宣告）。
   缺 env∕空值∕格式錯∕讀不到→`target_forbidden`∕`whitelist_unreadable`，零 transport。
 - **判定∕預扣同鎖**：白名單成員＋頻控（capacity/window_s）＋內容雜湊 cooldown 去重，
   在一次鎖持有內完成判定與額度預扣（並發兩送不得同耗一額度）。
+- **預扣生命週期（覆核 0527262-H1）**：allow 回傳 token；`SENT`∕`UNKNOWN` 保留去重視窗
+  （保守防重發）；**確定未送達**（transport_down∕無 transport）→`release(token)` 歸還，
+  允許立即安全重試；release 只認自己的 token，不誤釋他人佔用。頻控額度由「企圖」
+  消耗、失敗不回滾（保守保護遠端端點）。
+- **runtime 正字＝schema 正字（覆核 0527262-H4/H5）**：直接構造與 `from_dict` 走同一
+  驗證路徑；整數欄位拒小數∕bool、`mute` 需布爾值、數字需有限、ID 不經 `str()` 轉化。
 - `deliver` 逐項結果：`SENT`（含 `platform_msg_id`）∕`FAILED`（確定無遠端副作用）∕
   `SUPPRESSED`（cooldown 重複）∕`UNKNOWN`（鐵律 8）。**回執含逐項 ID**；程序終止後
   不要求可重組的回執持久化。呼叫端只准對「確定無遠端副作用」的失敗安全重試。
 - `render`：TG Markdown／LINE 純文字降級＋鐵律 6 附件政策。
-- 審計：投放決定**先行**落 JSONL（失敗→整批未送，`audit_write_failed`）。
+- 審計：投放**逐目標決定**（含 `policy_denied`）先行落 JSONL，任何決定審計失敗→歸還
+  預扣＋整批零 transport（`audit_write_failed`）；結果審計失敗僅標 `audit_error`。
 
 ## 4. 持久化邊界（R1∕R2 回收後的最小集）
 
@@ -138,6 +153,9 @@ channels:
 - 選配（頻控∕去重）：`rate_capacity`／`rate_window_s`／`cooldown_s`。
 - CI：以 schema 驗證正例＋**已知非法反例**（`tests/fixtures/routing_bad.yaml`：
   缺 whitelist_env∕to_env 灌 ID 形態→必須被拒）（C6）。
+- CI（發布閘）：自有契約測＋**外部驗收證物測**（`tests/test_contract_gaps.py`，
+  原封收錄）同跑；另於乾淨 venv 安裝**建置出的 wheel** 煙測錯誤映射隨套件分發
+  （`tools/wheel_smoke.py`）。雙 OS×雙 Python 版本。
 
 ## 6. lint∕守護分層（同 v1， unchanged）
 

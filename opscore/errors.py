@@ -1,7 +1,10 @@
-"""SPEC v2 §1 錯誤正典：局部碼→全域四類（schemas/error_map.json 為映射正典）。"""
+"""SPEC v2 §1 錯誤正典：局部碼→全域四類（opscore/error_map.json 為映射正典）。
+
+映射檔在套件內（importlib.resources 載入）→wheel 安裝後仍可用（覆核 0527262-H2）。
+"""
 import json
 import threading
-from pathlib import Path
+from importlib import resources
 
 _lock = threading.Lock()
 _map = None
@@ -12,10 +15,10 @@ def error_map():
     if _map is None:
         with _lock:
             if _map is None:
-                p = (Path(__file__).resolve().parent.parent
-                     / "schemas" / "error_map.json")
-                with open(p, encoding="utf-8") as f:
-                    _map = json.load(f)
+                raw = (resources.files("opscore")
+                       .joinpath("error_map.json")
+                       .read_text(encoding="utf-8"))
+                _map = json.loads(raw)
     return _map
 
 
